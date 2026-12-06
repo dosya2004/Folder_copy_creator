@@ -1,167 +1,201 @@
-import sys
-import os
-import shutil
-import time
-import logging
+"""
+One-way folder synchronization: makes the replica an exact copy of the source.
+
+Usage:
+    python sync.py <source> <replica> <interval_seconds> <sync_count> <log_file>
+"""
+
+import argparse
 import hashlib
+import logging
+import shutil
+import sys
+import time
 from pathlib import Path
 
+CHUNK_SIZE = 64 * 1024
+logger = logging.getLogger("sync")
 
-def setup_logging(log_file: str):
-    """Configure logging to file and console"""
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s:%(levelname)s:%(message)s",
-        handlers=[
-            logging.FileHandler(log_file, mode="a"),
-            logging.StreamHandler()
-        ]
+
+def setup_logging(log_file: Path) -> None:
+    """Log to both the console and the log file."""
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    formatter = logging.Formatter("%(asctime)s %(levelname)s: %(message)s")
+
+    file_handler = logging.FileHandler(log_file, mode="a", encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+
+    logger.setLevel(logging.INFO)
+    logger.addHandler(file_handler)
+    logger.addHandler(console_handler)
+
+
+def file_md5(path: Path) -> str:
+    """Return the MD5 hex digest of a file, read in chunks."""
+    md5 = hashlib.md5()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(CHUNK_SIZE), b""):
+            md5.update(chunk)
+    return md5.hexdigest()
+
+
+def files_are_equal(source_file: Path, replica_file: Path) -> bool:
+    """Compare sizes first (cheap), then MD5 of the content."""
+    if source_file.stat().st_size != replica_file.stat().st_size:
+        return False
+    return file_md5(source_file) == file_md5(replica_file)
+
+
+def is_real_dir(path: Path) -> bool:
+    """True for a directory, False for a symlink pointing to one."""
+    return path.is_dir() and not path.is_symlink()
+
+
+def remove_path(path: Path, relative: Path) -> None:
+    """Delete a file, symlink or whole directory tree from the replica."""
+    if is_real_dir(path):
+        shutil.rmtree(path)
+        logger.info(f"Removed directory: {relative}")
+    else:
+        path.unlink()
+        logger.info(f"Removed file: {relative}")
+
+
+def remove_extra_items(source: Path, replica: Path) -> None:
+    """Remove everything in the replica that is missing in the source
+    or has a different type there (file vs directory)."""
+    # Collect the list first: never delete while rglob is still walking.
+    for item in list(replica.rglob("*")):
+        if not item.exists() and not item.is_symlink():
+            continue  # already removed together with its parent directory
+        relative = item.relative_to(replica)
+        source_item = source / relative
+
+        same_type = source_item.exists() and is_real_dir(source_item) == is_real_dir(item)
+        if not same_type:
+            try:
+                remove_path(item, relative)
+            except OSError as e:
+                logger.error(f"Cannot remove {relative}: {e}")
+
+
+def copy_new_and_changed(source: Path, replica: Path) -> None:
+    """Create missing directories and copy new or changed files."""
+    for source_item in source.rglob("*"):
+        relative = source_item.relative_to(source)
+        replica_item = replica / relative
+
+        try:
+            if is_real_dir(source_item):
+                if not replica_item.exists():
+                    replica_item.mkdir(parents=True)
+                    logger.info(f"Created directory: {relative}")
+            elif not replica_item.exists():
+                shutil.copy2(source_item, replica_item)
+                logger.info(f"Created file: {relative}")
+            elif not files_are_equal(source_item, replica_item):
+                shutil.copy2(source_item, replica_item)
+                logger.info(f"Updated file: {relative}")
+        except OSError as e:
+            logger.error(f"Cannot copy {relative}: {e}")
+
+
+def synchronize(source: Path, replica: Path) -> None:
+    """Run one full synchronization pass."""
+    if not source.is_dir():
+        raise FileNotFoundError(f"Source folder is not available: {source}")
+    replica.mkdir(parents=True, exist_ok=True)
+    remove_extra_items(source, replica)
+    copy_new_and_changed(source, replica)
+
+
+def run(source: Path, replica: Path, interval: int, count: int) -> None:
+    """Synchronize `count` times, waiting `interval` seconds between starts."""
+    for number in range(1, count + 1):
+        started = time.monotonic()
+        logger.info(f"Synchronization #{number} of {count} started")
+        try:
+            synchronize(source, replica)
+            logger.info(f"Synchronization #{number} finished")
+        except OSError as e:
+            # One failed pass should not stop the remaining ones.
+            logger.error(f"Synchronization #{number} failed: {e}")
+
+        if number < count:
+            elapsed = time.monotonic() - started
+            time.sleep(max(0.0, interval - elapsed))
+
+    logger.info(f"All {count} synchronizations done")
+
+
+def positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def non_negative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be 0 or greater")
+    return number
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="One-way synchronization of a source folder to a replica folder."
     )
+    parser.add_argument("source", type=Path, help="path to the source folder")
+    parser.add_argument("replica", type=Path, help="path to the replica folder")
+    parser.add_argument("interval", type=non_negative_int,
+                        help="seconds between synchronizations")
+    parser.add_argument("count", type=positive_int,
+                        help="number of synchronizations to perform")
+    parser.add_argument("log_file", type=Path, help="path to the log file")
+    return parser.parse_args()
 
 
-def log_message(message: str, level: str = "info"):
-    #Log a message with specified level
-    if level == "info":
-        logging.info(message)
-    elif level == "warning":
-        logging.warning(message)
-    elif level == "error":
-        logging.error(message)
-
-
-def get_first_file_hash(source_path: str) -> str | None:
-    
-    #Calculate MD5 hash of the first encountered file in the source folder.
-    #Returns None if no files are found.
-    
-    source_path_obj = Path(source_path)
-    for file in source_path_obj.rglob("*"):
-        if file.is_file():
-            hash_md5 = hashlib.md5()
-            with file.open("rb") as f:
-                for chunk in iter(lambda: f.read(4096), b""):
-                    hash_md5.update(chunk)
-            return hash_md5.hexdigest()
+def validate_paths(source: Path, replica: Path) -> str | None:
+    """Return an error message, or None if the paths are fine."""
+    if not source.is_dir():
+        return f"Source folder does not exist: {source}"
+    src, rep = source.resolve(), replica.resolve()
+    if src == rep:
+        return "Source and replica must be different folders"
+    if src in rep.parents or rep in src.parents:
+        return "Source and replica must not be inside each other"
+    if replica.exists() and not replica.is_dir():
+        return f"Replica path exists and is not a folder: {replica}"
     return None
 
 
-def remove_extra_files(source_path: str, replica_path: str):
-    #Remove files/folders from replica that don't exist in source
-    source_path_obj = Path(source_path)
-    replica_path_obj = Path(replica_path)
+def main() -> int:
+    args = parse_args()
 
-    # Remove extra files
-    for item in replica_path_obj.rglob("*"):
-        relative_path = item.relative_to(replica_path_obj)
-        source_item = source_path_obj / relative_path
-        if not source_item.exists():
-            if item.is_file():
-                log_message(f"Removing extra file: {relative_path}")
-                item.unlink()
-            elif item.is_dir():
-                try:
-                    item.rmdir()
-                    log_message(f"Removed empty directory: {relative_path}")
-                except OSError:
-                    pass  # Directory not empty
-
-
-def copy_files(source_path: str, replica_path: str):
-    #Copy/update files from source to replica
-    source_path_obj = Path(source_path)
-    replica_path_obj = Path(replica_path)
-
-    for source_item in source_path_obj.rglob("*"):
-        relative_path = source_item.relative_to(source_path_obj)
-        replica_item = replica_path_obj / relative_path
-
-        if source_item.is_dir():
-            replica_item.mkdir(parents=True, exist_ok=True)
-        else:
-            needs_copy = True
-            if replica_item.exists():
-                source_mtime = source_item.stat().st_mtime
-                replica_mtime = replica_item.stat().st_mtime
-                source_size = source_item.stat().st_size
-                replica_size = replica_item.stat().st_size
-                if abs(source_mtime - replica_mtime) < 1 and source_size == replica_size:
-                    needs_copy = False
-            if needs_copy:
-                log_message(f"Copying file: {relative_path}")
-                shutil.copy2(source_item, replica_item)
-
-
-def sync_folders(source_path: str, replica_path: str, interval: int, max_syncs: int):
-    #Synchronize source folder to replica folder periodically
-    sync_count = 0
-
-    while sync_count < max_syncs:
-        log_message(f"Starting synchronization #{sync_count + 1}")
-
-        Path(source_path).mkdir(parents=True, exist_ok=True)
-        Path(replica_path).mkdir(parents=True, exist_ok=True)
-
-        remove_extra_files(source_path, replica_path)
-        copy_files(source_path, replica_path)
-
-        log_message(f"Synchronization #{sync_count + 1} completed successfully")
-
-        sync_count += 1
-        if sync_count >= max_syncs:
-            log_message(f"Completed {max_syncs} synchronizations. Stopping.")
-            break
-
-        log_message(f"Next synchronization in {interval} seconds...")
-        time.sleep(interval)
-
-
-def main():
-    
-    
-    #Entry point for the script.
-    #Expected arguments (in strict order):
-    #1) path to source folder
-    #2) path to replica folder
-    #3) interval between synchronizations (int)
-    #4) amount of synchronizations (int)
-    #5) path to log file
-    
-    if len(sys.argv) != 6:
-        print("Usage: python sync.py <source> <replica> <interval> <count> <log_file>")
-        return
-
-    source = sys.argv[1]
-    replica = sys.argv[2]
-    try:
-        interval = int(sys.argv[3])
-        max_syncs = int(sys.argv[4])
-    except ValueError:
-        print("Interval and count must be integers")
-        return
-    log_file = sys.argv[5]
-
-    setup_logging(log_file)
-
-    log_message("Starting folder synchronization")
-    log_message(f"Source: {source}")
-    log_message(f"Replica: {replica}")
-    log_message(f"Interval: {interval} seconds")
-    log_message(f"Synchronizations to perform: {max_syncs}")
-
-    # Calculate and log hash of first file
-    file_hash = get_first_file_hash(source)
-    if file_hash:
-        log_message(f"MD5 of first file in source: {file_hash}")
-    else:
-        log_message("No files found in source to hash")
+    error = validate_paths(args.source, args.replica)
+    if error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
 
     try:
-        sync_folders(source, replica, interval, max_syncs)
+        setup_logging(args.log_file)
+    except OSError as e:
+        print(f"Error: cannot open log file {args.log_file}: {e}", file=sys.stderr)
+        return 1
+
+    logger.info(f"Source: {args.source.resolve()}")
+    logger.info(f"Replica: {args.replica.resolve()}")
+    logger.info(f"Interval: {args.interval} s, synchronizations: {args.count}")
+
+    try:
+        run(args.source, args.replica, args.interval, args.count)
     except KeyboardInterrupt:
-        log_message("Synchronization stopped by user")
-    except Exception as e:
-        log_message(f"Fatal error: {str(e)}", "error")
+        logger.info("Stopped by user")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
