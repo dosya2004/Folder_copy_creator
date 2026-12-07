@@ -1,0 +1,13 @@
+.git
+.venv
+__pycache__
+*.pyc
+Folder Sync.app
+Folder Sync.command
+gui.py
+requirements.txt
+copy.zip
+raw_versionOf+the+finalCode.py
+*.log
+.env
+sync-data

@@ -1,0 +1,27 @@
+# Folder Sync in Docker.
+#   docker compose up sync               run the synchronization
+#   docker compose run --rm tests        run the tests
+# Folders and timing come from .env (copy .env.example to .env and edit it).
+
+services:
+  sync:
+    build: .
+    image: folder-sync
+    init: true
+    volumes:
+      - ${SOURCE_DIR:-./sync-data/source}:/data/source:ro   # read-only: the source is never changed
+      - ${REPLICA_DIR:-./sync-data/replica}:/data/replica
+      - ${LOG_DIR:-./sync-data/logs}:/data/logs
+    command:
+      - /data/source
+      - /data/replica
+      - "${INTERVAL:-10}"
+      - "${COUNT:-3}"
+      - /data/logs/sync.log
+
+  tests:
+    build: .
+    image: folder-sync
+    profiles: [tests]
+    entrypoint: ["python", "-m", "unittest", "-v", "test_sync"]
+    command: []
